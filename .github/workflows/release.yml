@@ -91,8 +91,8 @@ jobs:
         working-directory: src
         run: |
           if ! bash ./gradlew -Prelease :app:createReleaseDistributable ${{ matrix.task }} --no-daemon --quiet > "$RUNNER_TEMP/build.log" 2>&1; then
-            echo "The build failed. This log is public, so it only names the task that failed:"
-            grep -oE "Execution failed for task '[A-Za-z0-9:]+'" "$RUNNER_TEMP/build.log" | sort -u || true
+            echo "The build failed. This log is public, so it gives Gradle's own summary and never a line of source:"
+            sed -n '/^\* What went wrong/,/^\* Try/p' "$RUNNER_TEMP/build.log" | grep -vE '^(e|w): |\.(kt|kts|rs)\b|Command: ' | cut -c1-300 | head -n 12 || true
             exit 1
           fi
           echo "Built."
