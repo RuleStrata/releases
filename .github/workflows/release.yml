@@ -1,0 +1,137 @@
+# Builds the RuleStrata installers and puts them in a draft release. A person publishes the draft; nothing here does.
+#
+# The source is private and these logs are public, so every build step writes to a file that stays on the machine and is
+# thrown away with it. The log here says only which step passed or failed.
+name: Release
+
+# Started by hand, by someone who can write to this repository. Never by a pull request.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit of the source
+        default: main
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: release
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GH_REPO: ${{ github.repository }}
+  TAG: draft-${{ github.run_id }}
+
+jobs:
+  draft:
+    name: Open the draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$TAG" --draft --title "RuleStrata, being built" --notes "Being built."
+
+  build:
+    name: ${{ matrix.name }}
+    needs: draft
+    runs-on: ${{ matrix.os }}
+    environment: release
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS, Apple silicon
+            os: macos-latest
+            task: ":app:packageReleaseDmg"
+            app: src/app/build/compose/binaries/main-release/app/RuleStrata.app/Contents/MacOS/RuleStrata
+            made: src/app/build/compose/binaries/main-release/dmg/*.dmg
+            file: RuleStrata-macOS-Apple-Silicon.dmg
+          - name: macOS, Intel
+            os: macos-15-intel
+            task: ":app:packageReleaseDmg"
+            app: src/app/build/compose/binaries/main-release/app/RuleStrata.app/Contents/MacOS/RuleStrata
+            made: src/app/build/compose/binaries/main-release/dmg/*.dmg
+            file: RuleStrata-macOS-Intel.dmg
+          - name: Windows
+            os: windows-latest
+            task: ":app:packageSetup"
+            app: src/app/build/compose/binaries/main-release/app/RuleStrata/RuleStrata.exe
+            made: src/app/build/installer/*.exe
+            file: RuleStrata-Windows-Setup.exe
+    steps:
+      # Each action is GitHub's own and named by its commit, so a tag that moves cannot change what runs.
+      - name: Fetch the source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: RuleStrata/rulestrata
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          persist-credentials: false
+          path: src
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Rust
+        run: rustup toolchain install 1.97.1 --profile minimal > "$RUNNER_TEMP/rust.log" 2>&1 && rustup default 1.97.1 >> "$RUNNER_TEMP/rust.log" 2>&1
+
+      - name: Build and rename
+        working-directory: src
+        run: |
+          if ! bash ./gradlew -Prelease :app:createReleaseDistributable ${{ matrix.task }} --no-daemon --quiet > "$RUNNER_TEMP/build.log" 2>&1; then
+            echo "The build failed. This log is public, so it only names the task that failed:"
+            grep -oE "Execution failed for task '[A-Za-z0-9:]+'" "$RUNNER_TEMP/build.log" | sort -u || true
+            exit 1
+          fi
+          echo "Built."
+
+      # The names of screens and rules must be gone, the browser helper and the asset library must be there, and the app must answer.
+      - name: Check the app
+        env:
+          APP: ${{ matrix.app }}
+        run: |
+          app="$APP"
+          root=$(dirname "$app"); [ "$RUNNER_OS" = macOS ] && root=$(dirname "$root")
+          jar=$(find "$root/app" -maxdepth 1 -name 'app-jvm*.jar' | head -n 1)
+          test -s "$jar" || { echo "The app's own code was not found."; exit 1; }
+          if unzip -l "$jar" | grep -qE 'ReviewCard|DesignMoves|ShellKt'; then echo "The names were not removed."; exit 1; fi
+          test -n "$(find "$root/app/resources" -name 'rulestrata-web*' -type f | head -n 1)" || { echo "The browser helper is missing."; exit 1; }
+          test -s "$root/app/resources/asset-library/manifest.json" || { echo "The asset library is missing."; exit 1; }
+          version=$(grep "^app.version=" src/gradle.properties | cut -d= -f2 | tr -d "\r")
+          test "$("$app" version 2>/dev/null | tr -d "\r")" = "RuleStrata $version" || { echo "The app does not give its version."; exit 1; }
+          "$app" kit 2>/dev/null | grep -q '"colours"' || { echo "The app cannot read a brand kit."; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "Checked."
+
+      # Opens the window for half a minute. A fault while drawing it shows up as an exception or a closed app.
+      - name: Open the app
+        env:
+          APP: ${{ matrix.app }}
+        run: |
+          "$APP" > "$RUNNER_TEMP/open.log" 2>&1 &
+          pid=$!
+          sleep 30
+          kill -0 "$pid" 2>/dev/null || { echo "The app closed by itself."; exit 1; }
+          if grep -qE "Exception|NoSuchMethod|UnsatisfiedLink|ClassNotFound" "$RUNNER_TEMP/open.log"; then echo "The app reported a fault."; exit 1; fi
+          kill "$pid" || true
+          echo "Opened and stayed open."
+
+      - name: Add to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p out && cp ${{ matrix.made }} "out/${{ matrix.file }}"
+          gh release upload "$TAG" "out/${{ matrix.file }}"
+          echo "RuleStrata $VERSION" && ls -l out | awk '{print $5, $9}'
