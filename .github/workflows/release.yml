@@ -112,6 +112,11 @@ jobs:
           version=$(grep "^app.version=" src/gradle.properties | cut -d= -f2 | tr -d "\r")
           test "$("$app" version 2>/dev/null | tr -d "\r")" = "RuleStrata $version" || { echo "The app does not give its version."; exit 1; }
           "$app" kit 2>/dev/null | grep -q '"colours"' || { echo "The app cannot read a brand kit."; exit 1; }
+          # An AI app talks to it over its input and output. It lists its tools, says it is switched off, and stops when the input ends.
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"check","version":"1"}}}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_brand"}}' | "$app" mcp > "$RUNNER_TEMP/mcp.txt" 2>/dev/null || { echo "The AI app connection ended with a fault."; exit 1; }
+          test "$(wc -l < "$RUNNER_TEMP/mcp.txt" | tr -d ' ')" = 3 || { echo "The AI app connection did not give three answers."; exit 1; }
+          grep -q '"save_draft"' "$RUNNER_TEMP/mcp.txt" || { echo "The AI app connection lists no tools."; exit 1; }
+          grep -q 'not open to AI apps' "$RUNNER_TEMP/mcp.txt" || { echo "The AI app connection is not off to begin with."; exit 1; }
           echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "Checked."
 
